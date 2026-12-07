@@ -12,6 +12,13 @@ services:
       MAX_WAIT_SECONDS: "90"
       POLL_INTERVAL_SECONDS: "0.5"
       REPORT_RETENTION_HOURS: "24"
+      SQLITE_BUSY_TIMEOUT_MS: "5000"
+      # Expired-report cleanup runs in a background thread, never in the
+      # POST /api/v1/reports write path. Each sweep deletes at most this many
+      # rows per committed batch, then sleeps before the next sweep.
+      PRUNE_ENABLED: "true"
+      PRUNE_BATCH_SIZE: "500"
+      PRUNE_INTERVAL_SECONDS: "5"
     volumes:
       - clearance-data:/data
     restart: unless-stopped

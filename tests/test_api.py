@@ -57,6 +57,41 @@ def test_health(api):
     assert client.get("/healthz").json() == {"status": "ok"}
 
 
+def test_pruner_status_endpoint_reports_disabled_in_tests(api):
+    client, _, _ = api
+    response = client.get("/api/v1/maintenance/pruner")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["enabled"] is False
+    assert body["running"] is False
+    assert body["batch_size"] == 500
+    assert body["expired_remaining"] == 0
+
+
+def test_expired_late_report_rejected_with_distinct_error(api):
+    client, clock, service = api
+    cutoff = service.retention_cutoff_now()
+    expired = (
+        datetime.fromtimestamp(cutoff - 60, tz=timezone.utc)
+        .replace(second=0, microsecond=0)
+        .strftime("%Y-%m-%dT%H:%M:00Z")
+    )
+    response = client.post(
+        "/api/v1/reports",
+        json={
+            "gateway_id": "gateway-a",
+            "minute": expired,
+            "revision": 1,
+            "requests": 10,
+            "errors5xx": 0,
+        },
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert body["detail"]["error"] == "report_expired"
+    assert "retention" in body["detail"]["detail"]
+
+
 def test_report_validation_errors(api):
     client, clock, _ = api
     base = {

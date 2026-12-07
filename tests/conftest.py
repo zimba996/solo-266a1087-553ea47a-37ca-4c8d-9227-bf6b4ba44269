@@ -45,6 +45,8 @@ def settings(tmp_path) -> Settings:
         max_error_ratio=__import__("decimal").Decimal("0.05"),
         max_wait_seconds=60.0,
         poll_interval_seconds=0.25,
+        # Tests drive pruning explicitly; no background threads by default.
+        prune_enabled=False,
     )
 
 

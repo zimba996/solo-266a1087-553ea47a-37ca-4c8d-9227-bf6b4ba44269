@@ -14,7 +14,7 @@ Terminology
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Sequence
 
@@ -27,6 +27,18 @@ def minute_start(now: datetime) -> int:
     """Epoch seconds of the UTC minute containing ``now``."""
 
     return int(now.timestamp()) // 60 * 60
+
+
+def retention_cutoff(now: datetime, retention_hours: float) -> int:
+    """Oldest retained minute boundary.
+
+    Reports whose ``minute_start`` is strictly below this epoch minute are
+    outside the retention period. Flooring to the minute boundary keeps the
+    decision stable for the whole current minute and identical for ingestion
+    rejection, evaluation filtering and physical deletion.
+    """
+
+    return minute_start(now - timedelta(hours=retention_hours))
 
 
 def iso_minute(epoch: int) -> str:

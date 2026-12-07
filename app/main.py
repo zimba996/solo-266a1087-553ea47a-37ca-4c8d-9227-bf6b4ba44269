@@ -11,6 +11,7 @@ from . import __version__
 from .api import HealthOut, router
 from .config import Settings, load_settings
 from .db import Database
+from .pruner import ReportPruner
 from .service import ClearanceService
 
 
@@ -35,7 +36,13 @@ def create_app(
             app.state.db = service.db
             app.state.service = service
         app.state.settings = resolved
-        yield
+        pruner = ReportPruner(resolved, app.state.db)
+        app.state.pruner = pruner
+        pruner.start()
+        try:
+            yield
+        finally:
+            pruner.stop()
 
     app = FastAPI(
         title="Release Clearance Service",
@@ -43,7 +50,8 @@ def create_app(
         summary=(
             "Collects minute-level request/5xx reports from two gateways and "
             "issues release clearance credentials once the last five complete "
-            "minutes are complete and healthy."
+            "minutes are complete and healthy. Expired reports are reaped in "
+            "the background, off the report write path."
         ),
         lifespan=lifespan,
     )

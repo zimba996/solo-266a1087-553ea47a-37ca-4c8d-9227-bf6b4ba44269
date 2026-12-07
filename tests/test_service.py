@@ -1,13 +1,14 @@
 """Service-level tests: revision booking, waiting, atomic grant, restart."""
 
-from datetime import timedelta
+import sqlite3
 from decimal import Decimal
 
 import pytest
 
 from app.db import Database
-from app.domain import iso_minute, last_complete_minutes
-from app.service import ClearanceService
+from app.domain import iso_minute, last_complete_minutes, retention_cutoff
+from app.pruner import ReportPruner
+from app.service import ClearanceService, ReportExpired
 
 
 def _seed(service, clock, *, requests=100, errors=0, revision=1, skip=()):
@@ -186,13 +187,217 @@ def test_lookup_and_persistence_across_restart(settings, database, clock):
     assert replay.clearance["credential"] == granted.clearance["credential"]
 
 
-def test_prune_drops_reports_older_than_retention(service, clock):
+def test_ingest_does_not_prune_any_rows(service, clock):
+    """The report write path no longer performs retention cleanup."""
+
     old_minute = last_complete_minutes(clock.now(), 5)[0] - 60 * 60 * 30
-    service.ingest(
+    # Expired rows cannot be ingested anymore; seed one straight into the db.
+    service.db.record_report(
         gateway_id="gateway-a",
-        minute=datetime_from_epoch(old_minute),
+        minute_start=old_minute,
         revision=1,
-        requests=5,
-        errors=0,
+        request_count=5,
+        error_count=0,
+        received_at=clock.now(),
     )
-    assert service.db.fetch_reports([old_minute], ["gateway-a"]) == []
+    fresh_minute = datetime_from_epoch(last_complete_minutes(clock.now(), 5)[-1])
+    service.ingest(
+        gateway_id="gateway-a", minute=fresh_minute, revision=1, requests=5, errors=0
+    )
+    # The ancient row is still physically present: cleanup belongs to the pruner.
+    assert service.db.fetch_reports(
+        [old_minute], ["gateway-a"], min_minute_start=0
+    ) != []
+
+
+def test_expired_late_report_is_explicitly_rejected(service, clock):
+    cutoff = service.retention_cutoff_now()
+    expired = datetime_from_epoch(cutoff - 60)
+    boundary = datetime_from_epoch(cutoff)
+    with pytest.raises(ReportExpired) as excinfo:
+        service.ingest(
+            gateway_id="gateway-a", minute=expired, revision=1, requests=5, errors=0
+        )
+    assert "retention" in str(excinfo.value)
+    # The minute exactly on the cutoff is still within retention and accepted.
+    accepted, _ = service.ingest(
+        gateway_id="gateway-a", minute=boundary, revision=1, requests=5, errors=0
+    )
+    assert accepted is True
+
+
+def test_expired_rows_count_as_missing_even_before_physical_delete(service, clock):
+    """Retention is a read rule: not-yet-deleted rows are invisible to CI."""
+
+    minutes = _seed(service, clock, errors=0)
+    # Simulate time passing past retention without any physical cleanup.
+    clock.advance(int(service.settings.report_retention_hours * 3600) + 120)
+    # All seeded rows are still in the table ...
+    assert service.db.fetch_reports(
+        minutes, list(service.settings.gateway_ids), min_minute_start=0
+    )
+    # ... but a fresh application fixes its window on the new (empty) minutes,
+    # and the old rows are treated as absent rather than reviving the window.
+    current_minutes = last_complete_minutes(clock.now(), service.settings.window_minutes)
+    evaluation = service.evaluate_minutes(current_minutes)
+    assert evaluation.reason == "missing_reports"
+    assert len(evaluation.missing_reports) == len(minutes) * len(
+        service.settings.gateway_ids
+    )
+
+
+def test_waiting_window_marks_aged_out_minutes_as_missing(tmp_path, clock):
+    """A minute that ages out during/around the wait is missing, window fixed."""
+
+    settings = Settings(
+        database_path=str(tmp_path / "short.db"),
+        window_minutes=2,
+        max_error_ratio=Decimal("0.05"),
+        max_wait_seconds=60.0,
+        poll_interval_seconds=0.25,
+        report_retention_hours=3 / 60.0,  # three minutes, covers the 2-min window
+        prune_enabled=False,
+    )
+    db = Database(settings.database_path, settings.sqlite_busy_timeout_ms)
+    db.initialize()
+    svc = ClearanceService(
+        settings, db, clock=clock.now, monotonic=clock.monotonic, sleep=clock.advance
+    )
+    seeded = _seed(svc, clock, errors=0)
+
+    # Four minutes later the request window overlaps the newest seeded minute,
+    # but the three-minute retention cutoff already excludes it. Rows are NOT
+    # physically deleted, so the slot can only surface as a missing report.
+    clock.advance(4 * 60)
+    cutoff = retention_cutoff(clock.now(), settings.report_retention_hours)
+    assert seeded[-1] < cutoff
+    assert db.fetch_reports(seeded, list(settings.gateway_ids), min_minute_start=0)
+    # Window fixed at application time; it must not move while waiting.
+    fixed_window = last_complete_minutes(clock.now(), settings.window_minutes)
+
+    def advancing_sleep(seconds):
+        # No late report ever arrives; time keeps passing during the poll.
+        clock.advance(seconds)
+
+    svc.sleep = advancing_sleep
+    outcome = svc.request_clearance(release_id="rel-aged", wait_seconds=10)
+    assert outcome.granted is False
+    assert outcome.outcome == "timeout"
+    assert outcome.evaluation.reason == "missing_reports"
+    # The window never slid, even though time moved during the wait.
+    assert list(outcome.evaluation.minutes) == fixed_window
+
+
+def test_pruner_drains_backlog_in_batches_of_configured_size(service, clock):
+    settings = service.settings
+    db = service.db
+    now = clock.now()
+    cutoff = retention_cutoff(now, settings.report_retention_hours)
+    # 13 expired rows spread over old minutes.
+    for i in range(13):
+        db.record_report(
+            gateway_id="gateway-a" if i % 2 == 0 else "gateway-b",
+            minute_start=cutoff - 60 * (i + 1),
+            revision=1,
+            request_count=1,
+            error_count=0,
+            received_at=now,
+        )
+    pruner = ReportPruner(
+        settings, db, clock=clock.now, sleep=lambda _s: None
+    )
+    # Override the batch cap without mutating the frozen settings.
+    object.__setattr__(settings, "prune_batch_size", 5)
+    deleted = pruner.run_once()
+    assert deleted == 13
+    assert pruner.status().expired_remaining == 0
+    assert pruner.status().batches_run == 3  # 5 + 5 + 3
+    assert db.count_expired_reports(cutoff) == 0
+
+
+def test_pruner_continues_after_batch_failure(service, clock, monkeypatch):
+    settings = service.settings
+    db = service.db
+    now = clock.now()
+    cutoff = retention_cutoff(now, settings.report_retention_hours)
+    for i in range(6):
+        db.record_report(
+            gateway_id="gateway-a",
+            minute_start=cutoff - 60 * (i + 1),
+            revision=1,
+            request_count=1,
+            error_count=0,
+            received_at=now,
+        )
+    object.__setattr__(settings, "prune_batch_size", 2)
+    pruner = ReportPruner(settings, db, clock=clock.now, sleep=lambda _s: None)
+
+    calls = {"n": 0}
+    real_delete = db.delete_expired_reports_batch
+
+    def flaky(cutoff_value, limit):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("simulated locked database")
+        return real_delete(cutoff_value, limit)
+
+    monkeypatch.setattr(db, "delete_expired_reports_batch", flaky)
+    deleted = pruner.run_once()
+    assert deleted == 6
+    status = pruner.status()
+    assert status.failed_batches == 1
+    assert status.last_error is None  # cleared by the later success
+    assert status.expired_remaining == 0
+
+
+def test_pruner_resumes_after_restart(settings, database, clock):
+    now = clock.now()
+    cutoff = retention_cutoff(now, settings.report_retention_hours)
+    for i in range(7):
+        database.record_report(
+            gateway_id="gateway-a",
+            minute_start=cutoff - 60 * (i + 1),
+            revision=1,
+            request_count=1,
+            error_count=0,
+            received_at=now,
+        )
+    object.__setattr__(settings, "prune_batch_size", 3)
+    first = ReportPruner(settings, database, clock=clock.now, sleep=lambda _s: None)
+    assert first.run_once() == 7
+    # A second, "restarted" pruner on the same file finds nothing left to do.
+    restarted_db = Database(settings.database_path, settings.sqlite_busy_timeout_ms)
+    restarted = ReportPruner(
+        settings, restarted_db, clock=clock.now, sleep=lambda _s: None
+    )
+    assert restarted.run_once() == 0
+    assert restarted.status().expired_remaining == 0
+
+
+def test_pruner_runs_without_any_new_reports(settings, database, clock):
+    """The sweeper keeps working on an idle service."""
+
+    now = clock.now()
+    cutoff = retention_cutoff(now, settings.report_retention_hours)
+    for i in range(4):
+        database.record_report(
+            gateway_id="gateway-a",
+            minute_start=cutoff - 60 * (i + 1),
+            revision=1,
+            request_count=1,
+            error_count=0,
+            received_at=now,
+        )
+    object.__setattr__(settings, "prune_batch_size", 2)
+    object.__setattr__(settings, "prune_interval_seconds", 0.01)
+    pruner = ReportPruner(
+        settings, database, clock=clock.now, sleep=lambda _s: clock.advance(0)
+    )
+    pruner.start()
+    try:
+        deadline = clock.monotonic() + 5
+        while pruner.status().expired_remaining and clock.monotonic() < deadline:
+            pruner._stop.wait(0.01)
+        assert pruner.status().expired_remaining == 0
+    finally:
+        pruner.stop()

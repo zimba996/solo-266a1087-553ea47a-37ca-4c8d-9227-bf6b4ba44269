@@ -19,7 +19,13 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .domain import iso_minute
-from .service import ClearanceOutcome, ClearanceService, InvalidReport, UnknownGateway
+from .service import (
+    ClearanceOutcome,
+    ClearanceService,
+    InvalidReport,
+    ReportExpired,
+    UnknownGateway,
+)
 
 _RELEASE_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
 ReleaseId = Annotated[str, Path(pattern=_RELEASE_PATTERN)]
@@ -120,6 +126,22 @@ class HealthOut(BaseModel):
     status: str
 
 
+class PrunerStatusOut(BaseModel):
+    enabled: bool
+    running: bool
+    retention_hours: float
+    batch_size: int
+    interval_seconds: float
+    cutoff_minute: int | None
+    cutoff_minute_iso: str | None
+    expired_remaining: int
+    batches_run: int
+    rows_deleted: int
+    failed_batches: int
+    last_error: str | None
+    last_deleted_at: str | None
+
+
 # -- dependencies ---------------------------------------------------------
 def _service(request: Request) -> ClearanceService:
     return request.app.state.service
@@ -211,6 +233,10 @@ def submit_report(payload: ReportIn, service: ServiceDep) -> ReportAccepted:
         )
     except UnknownGateway as exc:
         raise _http_error(status.HTTP_404_NOT_FOUND, "unknown_gateway", str(exc)) from exc
+    except ReportExpired as exc:
+        raise _http_error(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "report_expired", str(exc)
+        ) from exc
     except InvalidReport as exc:
         raise _http_error(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "invalid_report", str(exc)
@@ -271,4 +297,31 @@ def verify_credential(payload: VerifyIn, service: ServiceDep) -> VerifyOut:
     return VerifyOut(
         release_id=payload.release_id,
         valid=service.verify_credential(payload.release_id, payload.credential),
+    )
+
+
+@router.get(
+    "/maintenance/pruner",
+    response_model=PrunerStatusOut,
+    summary="Background retention-sweeper status",
+    tags=["ops"],
+)
+def pruner_status(request: Request) -> PrunerStatusOut:
+    state = request.app.state.pruner.status()
+    return PrunerStatusOut(
+        enabled=state.enabled,
+        running=state.running,
+        retention_hours=state.retention_hours,
+        batch_size=state.batch_size,
+        interval_seconds=state.interval_seconds,
+        cutoff_minute=state.cutoff_minute,
+        cutoff_minute_iso=(
+            iso_minute(state.cutoff_minute) if state.cutoff_minute is not None else None
+        ),
+        expired_remaining=state.expired_remaining,
+        batches_run=state.batches_run,
+        rows_deleted=state.rows_deleted,
+        failed_batches=state.failed_batches,
+        last_error=state.last_error,
+        last_deleted_at=state.last_deleted_at,
     )

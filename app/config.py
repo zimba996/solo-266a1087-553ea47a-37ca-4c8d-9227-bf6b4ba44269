@@ -47,6 +47,20 @@ def _env_float(env: Mapping[str, str], name: str, default: float) -> float:
         raise ConfigurationError(f"{name} must be a number, got {raw!r}") from exc
 
 
+def _env_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ConfigurationError(
+        f"{name} must be one of true/false/1/0/yes/no/on/off, got {raw!r}"
+    )
+
+
 @dataclass(frozen=True)
 class Settings:
     database_path: str = "data/clearance.db"
@@ -60,6 +74,11 @@ class Settings:
     poll_interval_seconds: float = 0.5
     report_retention_hours: float = 24.0
     sqlite_busy_timeout_ms: int = 5000
+    # Background retention sweeper. Disabled in tests so service construction
+    # never spawns a thread; the application lifespan enables it explicitly.
+    prune_enabled: bool = True
+    prune_batch_size: int = 500
+    prune_interval_seconds: float = 5.0
 
     def __post_init__(self) -> None:
         if len(self.gateway_ids) != 2 or len(set(self.gateway_ids)) != 2:
@@ -78,6 +97,10 @@ class Settings:
             raise ConfigurationError("report_retention_hours must cover at least the evaluation window")
         if self.sqlite_busy_timeout_ms < 0:
             raise ConfigurationError("sqlite_busy_timeout_ms must be >= 0")
+        if self.prune_batch_size < 1:
+            raise ConfigurationError("prune_batch_size must be >= 1")
+        if self.prune_interval_seconds <= 0:
+            raise ConfigurationError("prune_interval_seconds must be > 0")
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
@@ -85,7 +108,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
 
     Recognised variables: CLEARANCE_DB_PATH, GATEWAY_IDS, WINDOW_MINUTES,
     MAX_ERROR_RATIO, MAX_WAIT_SECONDS, POLL_INTERVAL_SECONDS,
-    REPORT_RETENTION_HOURS, SQLITE_BUSY_TIMEOUT_MS.
+    REPORT_RETENTION_HOURS, SQLITE_BUSY_TIMEOUT_MS, PRUNE_ENABLED,
+    PRUNE_BATCH_SIZE, PRUNE_INTERVAL_SECONDS.
     """
 
     source = os.environ if env is None else env
@@ -94,6 +118,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         window_minutes = int(source.get("WINDOW_MINUTES", default.window_minutes))
         busy_timeout_ms = int(
             source.get("SQLITE_BUSY_TIMEOUT_MS", default.sqlite_busy_timeout_ms)
+        )
+        prune_batch_size = int(
+            source.get("PRUNE_BATCH_SIZE", default.prune_batch_size)
         )
     except ValueError as exc:
         raise ConfigurationError(f"integer environment value is invalid: {exc}") from exc
@@ -112,4 +139,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             source, "REPORT_RETENTION_HOURS", default.report_retention_hours
         ),
         sqlite_busy_timeout_ms=busy_timeout_ms,
+        prune_enabled=_env_bool(source, "PRUNE_ENABLED", default.prune_enabled),
+        prune_batch_size=prune_batch_size,
+        prune_interval_seconds=_env_float(
+            source, "PRUNE_INTERVAL_SECONDS", default.prune_interval_seconds
+        ),
     )

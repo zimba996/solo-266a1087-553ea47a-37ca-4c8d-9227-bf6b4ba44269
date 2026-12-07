@@ -33,6 +33,44 @@ request and 5xx counts, and CI can only get a release credential once the last
   key is also stored, so credentials issued before a restart still verify.
 - **Credential** — `rc1_<HMAC-SHA256(release_id|issued_at)>`; verify with
   `POST /api/v1/credentials/verify`.
+- **Retention cleanup is off the write path** — expired reports are deleted by
+  a background sweeper in bounded, independently committed batches. Ingestion
+  and CI signing never wait for a backlog to drain (see below).
+
+## Retention and the background sweeper
+
+Expired-report cleanup used to run inside `POST /api/v1/reports`, so a large
+backlog could stall gateway ingestion and CI issuance. That coupling is gone:
+
+- **Nothing is deleted in the report write path.** `POST /api/v1/reports` only
+  validates and books the report, in one short write transaction.
+- **A daemon thread (`ReportPruner`) sweeps every `PRUNE_INTERVAL_SECONDS`**,
+  deleting at most `PRUNE_BATCH_SIZE` expired rows per committed batch. It keeps
+  running when no reports arrive, because retention is time based.
+- **Failures are safe.** A failing batch rolls back entirely, is logged and is
+  retried on the next tick. There is no progress table: "what remains" is
+  answered by the rows themselves, so a batch failure or a process restart
+  simply continues deleting the remaining expired rows after the SQLite volume
+  is reattached.
+- **Retention is also a read/ingest rule, not just a delete rule.** A late
+  report whose minute is already older than `REPORT_RETENTION_HOURS` is
+  explicitly rejected with HTTP `422` and error `report_expired`. During a
+  clearance wait, minutes that age past retention count as missing reports even
+  if the sweeper has not physically deleted them yet; the window stays fixed at
+  application time and never slides forward to hunt for newer data.
+- **Issued credentials are unaffected.** Clearances are stored separately, so a
+  granted credential is still returned by lookup and verifies after its window's
+  reports age out or are deleted.
+
+Sweeper status is exposed for operators:
+
+```bash
+curl http://localhost:8000/api/v1/maintenance/pruner
+# {"enabled":true,"running":true,"retention_hours":24.0,"batch_size":500,
+#  "interval_seconds":5.0,"cutoff_minute":...,"cutoff_minute_iso":"...",
+#  "expired_remaining":0,"batches_run":12,"rows_deleted":6000,
+#  "failed_batches":0,"last_error":null,"last_deleted_at":"..."}
+```
 
 ## Run with Docker Compose
 
@@ -54,8 +92,11 @@ Configuration (environment variables, all optional):
 | `MAX_ERROR_RATIO` | `0.05` | combined 5xx limit (`0.05` or `5%`) |
 | `MAX_WAIT_SECONDS` | `90` | cap for `wait_seconds` |
 | `POLL_INTERVAL_SECONDS` | `0.5` | re-check interval while waiting |
-| `REPORT_RETENTION_HOURS` | `24` | prune reports older than this |
+| `REPORT_RETENTION_HOURS` | `24` | prune/reject reports older than this |
 | `SQLITE_BUSY_TIMEOUT_MS` | `5000` | SQLite lock timeout |
+| `PRUNE_ENABLED` | `true` | run the background retention sweeper thread |
+| `PRUNE_BATCH_SIZE` | `500` | max expired rows deleted per committed batch |
+| `PRUNE_INTERVAL_SECONDS` | `5` | idle time between sweeper passes |
 
 ## API examples
 
@@ -108,6 +149,15 @@ Refused (`409`) with `outcome` `deferred` (zero wait), `timeout` (wait
 exhausted) or `denied` (no traffic / ratio exceeded), plus `reason` and
 `missing_reports`.
 
+A late report whose minute is already past retention is refused outright
+(HTTP `422`, error `report_expired`) — expired minutes can never be filled
+again, so they count as missing reports rather than being silently revived:
+
+```json
+{"detail": {"error": "report_expired",
+            "detail": "report minute ... is older than the 24h retention period (cutoff ...)"}}
+```
+
 Look up a decision (works after restart):
 
 ```bash
@@ -129,6 +179,27 @@ Full runnable walkthrough (reports, grant, replay, lookup, verify):
 python examples/e2e_demo.py http://localhost:8000
 ```
 
+### Backlog demo: cleanup does not block reports or signing
+
+A short-retention compose profile makes the asynchronous sweeper observable.
+It starts the service (six-minute retention, batches of five, one-second
+interval), seeds an already-expired backlog into the same SQLite volume, and
+then runs an API walkthrough that proves the backlog is still draining while
+fresh reports are accepted, an expired late report is rejected, and a
+credential is issued and verified:
+
+```bash
+./run_backlog_demo.sh
+# or step by step:
+docker compose -f docker-compose.yml -f docker-compose.backlog.yml up --build -d
+docker compose -f docker-compose.yml -f docker-compose.backlog.yml \
+    run --rm --entrypoint python clearance examples/seed_backlog.py --rows 40
+python examples/backlog_demo.py http://localhost:8000
+```
+
+The demo polls `GET /api/v1/maintenance/pruner` and prints
+`expired_remaining` shrinking to zero while the API keeps serving traffic.
+
 ## Local development
 
 ```bash
@@ -141,11 +212,12 @@ uvicorn app.main:app --reload
 
 ```
 app/config.py    environment settings and validation
-app/domain.py    minute windows, revisions, evaluation rules
-app/db.py        SQLite schema, atomic report/clearance writes, signing key
-app/service.py   waiting, atomic first-grant, credential signing
+app/domain.py    minute windows, revisions, evaluation rules, retention cutoff
+app/db.py        SQLite schema, atomic writes, batched expired-row deletion
+app/service.py   waiting, atomic first-grant, credential signing, expiry rules
+app/pruner.py    background batched retention sweeper (off the write path)
 app/api.py       HTTP schemas and endpoints
-app/main.py      app factory and /healthz
+app/main.py      app factory, /healthz and sweeper lifespan
 tests/           domain, service and API tests (incl. concurrency/restart)
-examples/        runnable end-to-end demo
+examples/        runnable end-to-end and backlog demos
 ```

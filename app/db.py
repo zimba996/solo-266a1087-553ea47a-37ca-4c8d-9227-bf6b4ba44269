@@ -218,6 +218,8 @@ class Database:
         minutes: Sequence[int],
         gateway_ids: Sequence[str],
         connection: sqlite3.Connection | None = None,
+        *,
+        min_minute_start: int | None = None,
     ) -> list[ReportRecord]:
         if not minutes or not gateway_ids:
             return []
@@ -228,7 +230,12 @@ class Database:
             f"FROM reports WHERE minute_start IN ({minute_placeholders}) "
             f"AND gateway_id IN ({gateway_placeholders})"
         )
-        params = [*minutes, *gateway_ids]
+        params: list = [*minutes, *gateway_ids]
+        # Rows below the retention cutoff are logically gone even while the
+        # background sweeper still has them queued for physical deletion.
+        if min_minute_start is not None:
+            sql += " AND minute_start >= ?"
+            params.append(min_minute_start)
         if connection is None:
             with self._connection() as conn:
                 rows = conn.execute(sql, params).fetchall()
@@ -246,12 +253,50 @@ class Database:
             for row in rows
         ]
 
-    def prune_reports(self, older_than_minute_start: int) -> int:
-        with self._connection() as connection:
+    def count_expired_reports(
+        self,
+        older_than_minute_start: int,
+        connection: sqlite3.Connection | None = None,
+    ) -> int:
+        """How many rows are still physically present past retention."""
+
+        sql = "SELECT COUNT(*) FROM reports WHERE minute_start < ?"
+        if connection is None:
+            with self._connection() as conn:
+                return int(conn.execute(sql, (older_than_minute_start,)).fetchone()[0])
+        return int(connection.execute(sql, (older_than_minute_start,)).fetchone()[0])
+
+    def delete_expired_reports_batch(
+        self, older_than_minute_start: int, limit: int
+    ) -> int:
+        """Delete at most ``limit`` expired rows in one committed transaction.
+
+        Batching keeps a large backlog from holding the write lock long enough
+        to stall gateway ingestion or CI clearance writes. A failure rolls the
+        whole batch back; nothing about the remaining rows is mutated, so the
+        next sweep (or the next process) simply continues.
+        """
+
+        with self.transaction() as connection:
             cursor = connection.execute(
-                "DELETE FROM reports WHERE minute_start < ?", (older_than_minute_start,)
+                "DELETE FROM reports WHERE rowid IN ("
+                "SELECT rowid FROM reports WHERE minute_start < ? LIMIT ?"
+                ")",
+                (older_than_minute_start, int(limit)),
             )
             return cursor.rowcount
+
+    def prune_reports(self, older_than_minute_start: int, batch_size: int = 500) -> int:
+        """Synchronously sweep every expired row in batches; total rows deleted."""
+
+        total = 0
+        while True:
+            deleted = self.delete_expired_reports_batch(
+                older_than_minute_start, batch_size
+            )
+            total += deleted
+            if deleted < batch_size:
+                return total
 
     # -- clearances -------------------------------------------------------
     @staticmethod

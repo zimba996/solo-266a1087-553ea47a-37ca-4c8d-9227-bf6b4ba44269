@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Callable, Sequence
 
@@ -18,6 +18,7 @@ from .domain import (
     evaluate,
     iso_minute,
     last_complete_minutes,
+    retention_cutoff,
     utc_now,
 )
 
@@ -28,6 +29,10 @@ class UnknownGateway(ValueError):
 
 class InvalidReport(ValueError):
     pass
+
+
+class ReportExpired(ValueError):
+    """Raised when a late report's minute is already outside retention."""
 
 
 @dataclass(frozen=True)
@@ -86,7 +91,19 @@ class ClearanceService:
             )
         if minute.timestamp() > self.clock().timestamp():
             raise InvalidReport("minute must not be in the future")
+        # A late report for a minute that has already aged out of retention is
+        # rejected outright: that slot can never become reportable again, and
+        # CI must count it as a missing report rather than silently reviving it.
+        cutoff = retention_cutoff(self.clock(), self.settings.report_retention_hours)
+        if int(minute.timestamp()) < cutoff:
+            raise ReportExpired(
+                f"report minute {iso_minute(int(minute.timestamp()))} is older than "
+                f"the {self.settings.report_retention_hours:g}h retention period "
+                f"(cutoff {iso_minute(cutoff)})"
+            )
 
+        # The write path only books the report. Retention cleanup happens in the
+        # background pruner, so ingestion never waits on a backlog drain.
         accepted, stored_revision = self.db.record_report(
             gateway_id=gateway_id,
             minute_start=int(minute.timestamp()),
@@ -95,20 +112,23 @@ class ClearanceService:
             error_count=errors,
             received_at=received_at or self.clock(),
         )
-        if accepted:
-            self._prune()
         return accepted, stored_revision
 
-    def _prune(self) -> None:
-        keep_from = int(
-            (self.clock() - timedelta(hours=self.settings.report_retention_hours)).timestamp()
-        )
-        self.db.prune_reports(keep_from)
+    def retention_cutoff_now(self) -> int:
+        return retention_cutoff(self.clock(), self.settings.report_retention_hours)
 
     # -- evaluation ------------------------------------------------------
     def evaluate_minutes(self, minutes: Sequence[int], connection=None) -> Evaluation:
+        # Rows past retention are treated as absent even if the background
+        # sweeper has not physically deleted them yet. The window itself stays
+        # fixed at application time, so aged-out slots surface as missing
+        # reports instead of sliding the window forward.
+        cutoff = retention_cutoff(self.clock(), self.settings.report_retention_hours)
         rows: list[ReportRecord] = self.db.fetch_reports(
-            minutes, self.settings.gateway_ids, connection=connection
+            minutes,
+            self.settings.gateway_ids,
+            connection=connection,
+            min_minute_start=cutoff,
         )
         return evaluate(
             minutes=minutes,

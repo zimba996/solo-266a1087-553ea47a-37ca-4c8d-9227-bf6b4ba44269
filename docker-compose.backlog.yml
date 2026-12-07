@@ -1,0 +1,15 @@
+# Short-retention profile for the backlog demo.
+#
+# The production compose file keeps 24h of reports; this overlay shrinks
+# retention to six minutes and makes the background sweeper delete tiny
+# batches every second, so an artificially seeded backlog is visibly still
+# draining while the API keeps serving reports and clearance requests.
+#
+# Usage: docker compose -f docker-compose.yml -f docker-compose.backlog.yml up --build
+services:
+  clearance:
+    environment:
+      REPORT_RETENTION_HOURS: "0.1"        # six minutes
+      PRUNE_ENABLED: "true"
+      PRUNE_BATCH_SIZE: "5"
+      PRUNE_INTERVAL_SECONDS: "1"
